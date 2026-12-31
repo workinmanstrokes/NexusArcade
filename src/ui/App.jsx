@@ -90,6 +90,9 @@ export function App() {
     state: { history: [], nextScheduledIso: null, lastDailyRunIso: null, taskScheduled: false }
   });
   const [dailyModalOpen, setDailyModalOpen] = useState(false);
+  const [configInfo, setConfigInfo] = useState(null);
+  const [configDraft, setConfigDraft] = useState({ workspaceRoot: '', githubUsername: '' });
+  const [showHidden, setShowHidden] = useState(false);
 
   // Active Right-Pane Stage State
   const [activeItemId, setActiveItemId] = useState(null);
@@ -135,10 +138,19 @@ export function App() {
 
   async function loadCatalogAndDaily() {
     try {
-      const [catRes, dailyRes] = await Promise.all([
+      const [catRes, dailyRes, cfgRes] = await Promise.all([
         fetch('/api/catalog'),
-        fetch('/api/daily-update/status')
+        fetch('/api/daily-update/status'),
+        fetch('/api/config')
       ]);
+      if (cfgRes.ok) {
+        const cfgData = await cfgRes.json();
+        setConfigInfo(cfgData);
+        setConfigDraft({
+          workspaceRoot: cfgData.config?.workspaceRoot || '',
+          githubUsername: cfgData.config?.githubUsername || ''
+        });
+      }
       const catData = await catRes.json();
       setItems(catData.items || []);
       if (catData.spotlightIds) setSpotlightIds(catData.spotlightIds);
@@ -277,7 +289,7 @@ export function App() {
             setDailyStatus((prev) => ({
               ...prev,
               running: true,
-              progressMessage: 'Checking daily updates from workinmanstrokes...'
+              progressMessage: 'Checking daily updates from GitHub...'
             }));
           } else if (msg.type === 'daily:progress') {
             setDailyStatus((prev) => ({
@@ -297,7 +309,13 @@ export function App() {
             if (p.spotlightIds) setSpotlightIds(p.spotlightIds);
             notify(`Daily Update Complete: ${p.entry?.summary || 'All titles synced!'}`);
           } else if (msg.type === 'daily:error') {
-            setDailyStatus((prev) => ({ ...prev, running: false, progressMessage: '' }));
+            setDailyStatus((prev) => ({
+              ...prev,
+              running: false,
+              progressMessage: '',
+              state: { ...(prev.state || {}), status: 'error', error: msg.payload?.error || 'Sync failed' }
+            }));
+            notify(`Sync failed: ${msg.payload?.error || 'unknown error'}`);
           }
         } catch {
           // ignore
@@ -384,10 +402,50 @@ export function App() {
     }
   }
 
+  async function handleSaveConfig() {
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(configDraft)
+    });
+    const data = await res.json();
+    if (data.ok) {
+      setConfigInfo({ configured: true, config: data.config, problems: data.problems });
+      if (data.items) setItems(data.items);
+      notify('Configuration saved. Catalog rescanned with the new workspace.');
+    } else {
+      notify(`Could not save configuration: ${data.error || 'unknown error'}`);
+    }
+  }
+
+  async function handleOverride(item, kind) {
+    const enabled = kind === 'pinned' ? !item.pinned : !item.hidden;
+    const res = await fetch(`/api/items/${item.id}/override`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, enabled })
+    });
+    const data = await res.json();
+    if (data.items) setItems(data.items);
+    notify(`${item.title} ${enabled ? (kind === 'pinned' ? 'pinned' : 'hidden') : kind === 'pinned' ? 'unpinned' : 'unhidden'}.`);
+  }
+
+  async function handleOpenExternal(item) {
+    if (!item) return;
+    if (item.playType?.startsWith('web')) {
+      window.open(`/play/${item.id}/`, '_blank', 'noopener');
+      return;
+    }
+    const res = await fetch(`/api/items/${item.id}/open-external`, { method: 'POST' });
+    const data = await res.json();
+    notify(data.ok ? `Opened externally: ${data.target}` : `Could not open externally: ${data.error}`);
+  }
+
   const activeItem = items.find((i) => i.id === activeItemId) || null;
   const gamesCount = items.filter((i) => i.kind === 'game').length;
   const appsCount = items.filter((i) => i.kind === 'app').length;
-  const wmsCount = items.filter((i) => i.sourceOrg === 'workinmanstrokes').length;
+  const wmsCount = items.filter((i) => i.sourceOrg && i.sourceOrg !== 'local').length;
+  const githubUsername = configInfo?.config?.githubUsername || 'GitHub';
 
   const spotlightItems = spotlightIds
     .map((id) => items.find((i) => i.id === id))
@@ -395,6 +453,7 @@ export function App() {
   const featuredItems = spotlightItems.length >= 4 ? spotlightItems : items.slice(0, 6);
 
   const filteredItems = items
+    .filter((i) => showHidden || !i.hidden)
     .filter((i) => {
       if (search.trim()) {
         const q = search.toLowerCase();
@@ -408,7 +467,7 @@ export function App() {
       }
       if (filter === 'game') return i.kind === 'game';
       if (filter === 'app') return i.kind === 'app';
-      if (filter === 'wms') return i.sourceOrg === 'workinmanstrokes';
+      if (filter === 'wms') return i.sourceOrg && i.sourceOrg !== 'local';
       if (filter === 'updated')
         return Boolean(i.justUpdatedAt) || Date.now() - i.lastUpdatedMs < 48 * 3600 * 1000;
       if (filter === 'web') return i.playType.startsWith('web');
@@ -416,6 +475,7 @@ export function App() {
       return true;
     })
     .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       if (a.folderName === 'hockey-arcade-repo') return -1;
       if (b.folderName === 'hockey-arcade-repo') return 1;
       if (filter === 'updated') return b.lastUpdatedMs - a.lastUpdatedMs;
@@ -442,7 +502,7 @@ export function App() {
                 {gamesCount} Games • {appsCount} Apps
               </span>
               <span className="hidden md:inline-block text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                {wmsCount} workinmanstrokes
+                {wmsCount} {githubUsername}
               </span>
             </div>
           </div>
@@ -517,6 +577,39 @@ export function App() {
 
       {/* Main Split-Screen Body: Left Library Shelf + Right Live Playable Stage */}
       <div className="flex-1 flex min-h-0">
+        {/* FIRST-RUN CONFIGURATION */}
+        {configInfo && !configInfo.configured && !stageFullscreen && (
+          <div className="absolute z-40 top-14 left-1/2 -translate-x-1/2 w-[min(560px,92vw)] rounded-2xl bg-[#0b0f1d] border border-amber-500/40 shadow-2xl p-4 space-y-3">
+            <div className="text-sm font-black text-white">First-run setup</div>
+            <p className="text-xs text-slate-400">
+              NexusArcade has no saved configuration yet, so it is using defaults. Set your workspace
+              root and GitHub username; they are stored in config.local.json on this machine only.
+            </p>
+            <label className="block text-[11px] font-bold text-slate-300">
+              Workspace root
+              <input
+                value={configDraft.workspaceRoot}
+                onChange={(e) => setConfigDraft((d) => ({ ...d, workspaceRoot: e.target.value }))}
+                className="mt-1 w-full bg-[#06070c] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+              />
+            </label>
+            <label className="block text-[11px] font-bold text-slate-300">
+              GitHub username
+              <input
+                value={configDraft.githubUsername}
+                onChange={(e) => setConfigDraft((d) => ({ ...d, githubUsername: e.target.value }))}
+                className="mt-1 w-full bg-[#06070c] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+              />
+            </label>
+            <button
+              onClick={handleSaveConfig}
+              className="px-4 py-1.5 rounded-lg text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 cursor-pointer"
+            >
+              Save configuration
+            </button>
+          </div>
+        )}
+
         {/* LEFT PANE: Playable Games & Apps Shelf */}
         {!stageFullscreen && (
           <aside
@@ -558,7 +651,7 @@ export function App() {
                     { id: 'all', label: 'All' },
                     { id: 'game', label: 'Games' },
                     { id: 'app', label: 'Apps' },
-                    { id: 'wms', label: 'Workinmanstrokes' },
+                    { id: 'wms', label: 'GitHub' },
                     { id: 'updated', label: 'Updated' },
                     { id: 'web', label: 'Web' },
                     { id: 'native', label: 'Engine' }
@@ -578,6 +671,17 @@ export function App() {
                 </div>
               )}
             </div>
+
+            {!sidebarCollapsed && (
+              <div className="px-3 pb-2">
+                <button
+                  onClick={() => setShowHidden((v) => !v)}
+                  className="text-[10.5px] font-semibold text-slate-400 hover:text-white cursor-pointer"
+                >
+                  {showHidden ? 'Hide hidden entries' : 'Show hidden entries'}
+                </button>
+              </div>
+            )}
 
             {/* Cartridge List */}
             <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
@@ -634,10 +738,29 @@ export function App() {
                               )}
                               {item.engineLabel}
                             </span>
-                            <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                            <span
+                              className="text-[10px] font-mono text-slate-500 shrink-0"
+                              title={item.lastUpdatedIso ? `Last updated ${item.lastUpdatedIso}` : ''}
+                            >
                               {formatRelativeTime(item.lastUpdatedMs)}
                             </span>
                           </div>
+                          {(item.pinned || item.hidden || item.broken || item.sourceOnly) && (
+                            <div className="flex gap-1 mt-1 flex-wrap">
+                              {item.pinned && (
+                                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-amber-500/20 text-amber-300">PINNED</span>
+                              )}
+                              {item.hidden && (
+                                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-slate-700 text-slate-300">HIDDEN</span>
+                              )}
+                              {item.broken && (
+                                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-rose-500/20 text-rose-300" title={item.brokenReason || ''}>BROKEN</span>
+                              )}
+                              {item.sourceOnly && (
+                                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-indigo-500/20 text-indigo-300">SOURCE ONLY</span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </button>
@@ -659,9 +782,9 @@ export function App() {
                   <span className="hidden md:inline-block px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-cyan-300 border border-slate-700">
                     {activeItem.engineLabel}
                   </span>
-                  {activeItem.sourceOrg === 'workinmanstrokes' && (
+                  {activeItem.sourceOrg && activeItem.sourceOrg !== 'local' && (
                     <span className="hidden lg:inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                      workinmanstrokes
+                      {activeItem.sourceOrg}
                     </span>
                   )}
                   {pendingStageUpdate && (
@@ -770,6 +893,25 @@ export function App() {
                 )}
 
                 <button
+                  onClick={() => handleOpenExternal(activeItem)}
+                  title="Open externally (fallback if the stage cannot embed this title)"
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Open externally
+                </button>
+                <button
+                  onClick={() => handleOverride(activeItem, 'pinned')}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  {activeItem.pinned ? 'Unpin' : 'Pin'}
+                </button>
+                <button
+                  onClick={() => handleOverride(activeItem, 'hidden')}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  {activeItem.hidden ? 'Unhide' : 'Hide'}
+                </button>
+                <button
                   onClick={handleStopStage}
                   title="Stop / Close Active Game"
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 cursor-pointer"
@@ -797,7 +939,7 @@ export function App() {
                 </h1>
                 <p className="text-sm text-slate-400 max-w-2xl mx-auto">
                   Featuring <b className="text-cyan-300">Hockey Arcade 2026 (3D WebGL2)</b> plus all{' '}
-                  <b className="text-fuchsia-300">{wmsCount} workinmanstrokes</b> games &amp; apps — with
+                  <b className="text-fuchsia-300">{wmsCount} {githubUsername}</b> games &amp; apps — with
                   automatic daily GitHub updates, bundle rebuilds, and live hot-reload.
                 </p>
 
@@ -809,7 +951,7 @@ export function App() {
                     </div>
                     <div className="text-xs text-slate-300 truncate mt-0.5">
                       {dailyStatus.running
-                        ? dailyStatus.progressMessage || 'Syncing workinmanstrokes repositories...'
+                        ? dailyStatus.progressMessage || 'Syncing GitHub repositories...'
                         : latestSync?.summary ||
                           'Scheduled daily at 09:00 AM + automatic startup sync for new updates.'}
                     </div>
@@ -936,12 +1078,20 @@ export function App() {
                 <div className="text-sm font-bold text-rose-200">Could Not Launch Title</div>
                 <p className="text-xs text-slate-300">{stageError}</p>
                 {activeItem && (
-                  <button
-                    onClick={() => playInRightPane(activeItem)}
-                    className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
-                  >
-                    Retry
-                  </button>
+                  <div className="flex gap-2 justify-center">
+                    <button
+                      onClick={() => playInRightPane(activeItem)}
+                      className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                    <button
+                      onClick={() => handleOpenExternal(activeItem)}
+                      className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 cursor-pointer"
+                    >
+                      Open externally
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -961,7 +1111,7 @@ export function App() {
                     NexusArcade Daily Auto-Update Center
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Syncs new repos &amp; commits from github.com/workinmanstrokes every day
+                    Syncs new repos &amp; commits from github.com/{githubUsername} every day
                   </p>
                 </div>
               </div>
@@ -988,6 +1138,30 @@ export function App() {
                     Daily @ 09:00 AM + Startup Sync
                   </div>
                 </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 text-[11px] text-slate-300 space-y-1">
+                <div>
+                  Last sync:{' '}
+                  {dailyStatus.state?.lastSyncAt
+                    ? `${new Date(dailyStatus.state.lastSyncAt).toLocaleString()} via ${dailyStatus.state.lastTrigger || 'unknown'}`
+                    : 'never run'}
+                </div>
+                <div>
+                  Status: {dailyStatus.state?.status || 'never-run'}
+                  {dailyStatus.state?.lastSuccessAt
+                    ? ` · last success ${new Date(dailyStatus.state.lastSuccessAt).toLocaleString()}`
+                    : ''}
+                </div>
+                {dailyStatus.state?.error && (
+                  <div className="text-rose-300">Error: {dailyStatus.state.error}</div>
+                )}
+                {dailyStatus.state?.lock && (
+                  <div className="text-amber-300">
+                    Sync lock held by {dailyStatus.state.lock.trigger} since{' '}
+                    {new Date(dailyStatus.state.lock.acquiredAt).toLocaleString()}
+                  </div>
+                )}
               </div>
 
               {dailyStatus.running && (
@@ -1026,6 +1200,7 @@ export function App() {
                           {h.dateKey} ({h.trigger})
                         </span>
                         <span className="text-slate-400 font-mono">
+                          {h.status === 'error' ? 'ERROR · ' : ''}
                           {new Date(h.timestampIso).toLocaleTimeString()}
                         </span>
                       </div>

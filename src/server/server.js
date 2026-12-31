@@ -16,6 +16,13 @@ import {
   computeDailySpotlight,
   ensureWindowsDailyTaskRegistered
 } from './dailyUpdater.js';
+import {
+  loadConfig,
+  saveConfig,
+  configProblems,
+  applyOverrides,
+  setOverride
+} from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, '..', '..');
@@ -95,8 +102,15 @@ export async function startArcadeServer(port = ARCADE_PORT) {
     return { reused: true, port, url: `http://127.0.0.1:${port}` };
   }
 
-  const workspaceRoot = os.homedir();
-  let catalog = scanAllPlayables(workspaceRoot);
+  // Machine-specific settings come from config.local.json (first-run
+  // setup), never from hardcoded paths. See config.example.json.
+  let { config, configured, configFile, error: configError } = loadConfig();
+  const scanOptions = () => ({
+    githubUsername: config.githubUsername,
+    collectionDirName: config.collectionDirName
+  });
+  const workspaceRoot = config.workspaceRoot;
+  let catalog = applyOverrides(scanAllPlayables(workspaceRoot, scanOptions()), config);
   const managedServers = new Map(); // itemId -> ChildProcess
   const updateDebouncers = new Map();
   let dailyRunning = false;
@@ -122,7 +136,7 @@ export async function startArcadeServer(port = ARCADE_PORT) {
 
   function rescanCatalog(highlightPaths = new Set()) {
     const prevMap = new Map(catalog.map((c) => [c.id, c]));
-    catalog = scanAllPlayables(workspaceRoot).map((item) => {
+    catalog = applyOverrides(scanAllPlayables(workspaceRoot, scanOptions()), config).map((item) => {
       const old = prevMap.get(item.id);
       const isHighlighted = highlightPaths.has(path.resolve(item.path).toLowerCase());
       return {
@@ -144,19 +158,30 @@ export async function startArcadeServer(port = ARCADE_PORT) {
     broadcast('daily:started', { trigger });
 
     try {
-      const { state, entry } = await runDailyUpdate({
+      const { state, entry, alreadyRunning, heldBy } = await runDailyUpdate({
         workspaceRoot,
         trigger,
+        githubUsername: config.githubUsername,
+        collectionDirName: config.collectionDirName,
+        syncTime: config.syncTime,
+        staleLockMinutes: config.staleLockMinutes,
+        problems: configProblems(config),
         onProgress: (p) => {
           dailyProgressMsg = p.message;
           broadcast('daily:progress', p);
         }
       });
 
+      if (alreadyRunning) {
+        dailyRunning = false;
+        dailyProgressMsg = '';
+        return { ok: false, alreadyRunning: true, heldBy, state };
+      }
+
       const changedPaths = new Set([
         ...entry.updatedRepos.map((u) => path.resolve(u.path).toLowerCase()),
         ...entry.newReposCloned.map((n) =>
-          path.resolve(workspaceRoot, 'workinmanstrokes', n.name).toLowerCase()
+          path.resolve(workspaceRoot, config.collectionDirName, n.name).toLowerCase()
         )
       ]);
       rescanCatalog(changedPaths);
@@ -180,7 +205,7 @@ export async function startArcadeServer(port = ARCADE_PORT) {
   }
 
   // --- AUTOMATIC DAILY SCHEDULER (Startup Check + 30-Minute Date Rollover Watcher + Windows Task) ---
-  ensureWindowsDailyTaskRegistered().catch(() => {});
+  ensureWindowsDailyTaskRegistered(config.syncTime).catch(() => {});
 
   const bootState = loadDailyState();
   if (bootState.lastDailyDateKey !== getTodayDateKey()) {
@@ -200,7 +225,7 @@ export async function startArcadeServer(port = ARCADE_PORT) {
 
   // --- LIVE WORKSPACE WATCHER (Updates Arcade Whenever Any Game or App Updates!) ---
   const watcher = chokidar.watch(
-    [workspaceRoot, path.join(workspaceRoot, 'workinmanstrokes')],
+    [workspaceRoot, path.join(workspaceRoot, config.collectionDirName)],
     {
       ignoreInitial: true,
       persistent: true,
@@ -247,13 +272,13 @@ export async function startArcadeServer(port = ARCADE_PORT) {
         }, 1600)
       );
     } else {
-      const wmsPrefix = path.join(workspaceRoot, 'workinmanstrokes') + path.sep;
+      const wmsPrefix = path.join(workspaceRoot, config.collectionDirName) + path.sep;
       let candidateDir = null;
       if (normChanged.toLowerCase().startsWith(wmsPrefix.toLowerCase())) {
-        const rel = path.relative(path.join(workspaceRoot, 'workinmanstrokes'), normChanged);
+        const rel = path.relative(path.join(workspaceRoot, config.collectionDirName), normChanged);
         const sub = rel.split(path.sep)[0];
         if (sub && !sub.startsWith('.')) {
-          candidateDir = path.join(workspaceRoot, 'workinmanstrokes', sub);
+          candidateDir = path.join(workspaceRoot, config.collectionDirName, sub);
         }
       } else {
         const rel = path.relative(workspaceRoot, normChanged);
@@ -270,7 +295,7 @@ export async function startArcadeServer(port = ARCADE_PORT) {
         debounceKey,
         setTimeout(() => {
           updateDebouncers.delete(debounceKey);
-          const inspected = inspectPlayableCandidate(candidateDir);
+          const inspected = inspectPlayableCandidate(candidateDir, scanOptions());
           if (inspected && !catalog.some((c) => c.id === inspected.id)) {
             inspected.justUpdatedAt = Date.now();
             catalog.unshift(inspected);
@@ -306,7 +331,7 @@ export async function startArcadeServer(port = ARCADE_PORT) {
       }
     }
 
-    const refreshed = inspectPlayableCandidate(item.path);
+    const refreshed = inspectPlayableCandidate(item.path, scanOptions());
     if (refreshed) {
       refreshed.updateCount = prevCount;
       refreshed.justUpdatedAt = Date.now();
@@ -341,16 +366,82 @@ export async function startArcadeServer(port = ARCADE_PORT) {
   // --- API ENDPOINTS ---
 
   app.get('/api/health', (_req, res) => {
+    const sync = loadDailyState();
     res.json({
       ok: true,
       service: 'nexus-arcade',
-      count: catalog.length
+      count: catalog.length,
+      configured,
+      configError,
+      configProblems: configProblems(config),
+      sync: {
+        status: sync.status,
+        lastSyncAt: sync.lastSyncAt,
+        lastSuccessAt: sync.lastSuccessAt,
+        lastTrigger: sync.lastTrigger,
+        error: sync.error,
+        lock: sync.lock
+      }
     });
+  });
+
+  app.get('/api/config', (_req, res) => {
+    res.json({ ok: true, configured, configFile, configError, config, problems: configProblems(config) });
+  });
+
+  app.post('/api/config', (req, res) => {
+    try {
+      config = saveConfig({ ...config, ...(req.body || {}) });
+      configured = true;
+      configError = null;
+      rescanCatalog();
+      ensureWindowsDailyTaskRegistered(config.syncTime).catch(() => {});
+      res.json({ ok: true, configured, config, problems: configProblems(config), items: catalog });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/items/:id/override', (req, res) => {
+    const item = getItem(req.params.id);
+    if (!item) return res.status(404).json({ ok: false, error: 'Title not found' });
+    const { kind, enabled } = req.body || {};
+    try {
+      config = setOverride(config, kind, item.folderName, Boolean(enabled));
+      catalog = applyOverrides(catalog, config);
+      broadcast('catalog:rescan', catalog);
+      res.json({ ok: true, items: catalog, overrides: config.overrides });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/items/:id/open-external', async (req, res) => {
+    const item = getItem(req.params.id);
+    if (!item) return res.status(404).json({ ok: false, error: 'Title not found' });
+    const target =
+      item.playType && item.playType.startsWith('web')
+        ? `http://127.0.0.1:${port}/play/${item.id}/`
+        : item.path;
+    const opener =
+      process.platform === 'win32'
+        ? ['cmd', ['/c', 'start', '', target]]
+        : process.platform === 'darwin'
+          ? ['open', [target]]
+          : ['xdg-open', [target]];
+    try {
+      spawn(opener[0], opener[1], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      res.json({ ok: true, target });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message, target });
+    }
   });
 
   app.get('/api/catalog', (_req, res) => {
     res.json({
       ok: true,
+      configured,
+      githubUsername: config.githubUsername,
       items: catalog,
       spotlightIds: computeDailySpotlight(catalog),
       todayDateKey: getTodayDateKey()
@@ -393,6 +484,15 @@ export async function startArcadeServer(port = ARCADE_PORT) {
     const item = getItem(req.params.id);
     if (!item) return res.status(404).json({ ok: false, error: 'Title not found' });
 
+    if (item.broken) {
+      return res.status(400).json({
+        ok: false,
+        broken: true,
+        error: item.brokenReason || 'This entry is broken.',
+        openExternal: true
+      });
+    }
+
     if (item.playType === 'web-static') {
       const v = `${item.lastUpdatedMs}_${item.updateCount || 0}`;
       return res.json({
@@ -411,7 +511,7 @@ export async function startArcadeServer(port = ARCADE_PORT) {
         if (fs.existsSync(esb)) await runCommandAsync('node', [esb], item.path, 45000);
       }
       const buildOut = await runCommandAsync('npx.cmd', ['vite', 'build', '--base', './'], item.path, 120000);
-      const refreshed = inspectPlayableCandidate(item.path);
+      const refreshed = inspectPlayableCandidate(item.path, scanOptions());
       if (refreshed) {
         const idx = catalog.findIndex((c) => c.id === item.id);
         if (idx >= 0) catalog[idx] = refreshed;
@@ -530,7 +630,7 @@ public static class NexusArcadeAutoExport
       12 * 60 * 1000
     );
 
-    const refreshed = inspectPlayableCandidate(item.path);
+    const refreshed = inspectPlayableCandidate(item.path, scanOptions());
     if (refreshed) {
       const idx = catalog.findIndex((c) => c.id === item.id);
       if (idx >= 0) catalog[idx] = refreshed;

@@ -251,7 +251,9 @@ function parseGodotInfo(projectDir) {
   }
 }
 
-export function inspectPlayableCandidate(dirPath) {
+export function inspectPlayableCandidate(dirPath, options = {}) {
+  const githubUsername = options.githubUsername || 'workinmanstrokes';
+  const collectionDirName = options.collectionDirName || githubUsername;
   if (!fs.existsSync(dirPath)) return null;
   let entries;
   try {
@@ -271,9 +273,11 @@ export function inspectPlayableCandidate(dirPath) {
   }
 
   const gitOrigin = detectGitOrigin(dirPath) || '';
-  const isWorkinmanstrokes =
-    /workinmanstrokes/i.test(gitOrigin) ||
-    dirPath.toLowerCase().includes(`${path.sep}workinmanstrokes${path.sep}`) ||
+  const isGithubCollection =
+    gitOrigin.toLowerCase().includes(`${githubUsername.toLowerCase()}/`) ||
+    dirPath
+      .toLowerCase()
+      .includes(`${path.sep}${collectionDirName.toLowerCase()}${path.sep}`) ||
     [
       'FishingAlmanac',
       'HunterDuel',
@@ -520,13 +524,29 @@ export function inspectPlayableCandidate(dirPath) {
   const iconFile = findIconFile(dirPath, webRoot);
   const lastUpdatedMs = findLatestMtimeMs(dirPath, 2);
 
+  // Catalog hygiene: say plainly whether an entry can play in the stage,
+  // is source-only (needs a build/export first), or is broken (its launch
+  // target vanished). Broken entries stay visible with a reason instead
+  // of silently disappearing or failing only when clicked.
+  const sourceOnly = playType === 'unity-source';
+  let brokenReason = null;
+  if (playType === 'web-static' && (!webRoot || !fs.existsSync(path.join(webRoot, 'index.html')))) {
+    brokenReason = 'Web entry point (index.html) is missing.';
+  } else if ((playType === 'native-docked' || playType === 'godot-docked') && exePath && !fs.existsSync(exePath)) {
+    brokenReason = 'Executable is missing.';
+  } else if (playType === 'web-server' && !serverConfig?.url) {
+    brokenReason = 'Local server configuration is incomplete.';
+  }
+  const broken = Boolean(brokenReason);
+  const playable = !sourceOnly && !broken;
+
   return {
     id: makeId(dirPath),
     title: finalTitle,
     folderName,
     path: dirPath,
     godotPath: godotInfo?.godotDir || dirPath,
-    sourceOrg: isWorkinmanstrokes ? 'workinmanstrokes' : 'local',
+    sourceOrg: isGithubCollection ? githubUsername : 'local',
     gitOrigin: gitOrigin || null,
     kind: isGame ? 'game' : 'app',
     playType,
@@ -549,12 +569,20 @@ export function inspectPlayableCandidate(dirPath) {
     iconFile,
     lastUpdatedMs,
     lastUpdatedIso: new Date(lastUpdatedMs).toISOString(),
+    playable,
+    sourceOnly,
+    broken,
+    brokenReason,
+    pinned: false,
+    hidden: false,
     updateCount: 0,
     rebuilding: false
   };
 }
 
-export function scanAllPlayables(workspaceRoot = os.homedir()) {
+export function scanAllPlayables(workspaceRoot = os.homedir(), options = {}) {
+  const githubUsername = options.githubUsername || 'workinmanstrokes';
+  const collectionDirName = options.collectionDirName || githubUsername;
   const results = [];
   let topEntries = [];
   try {
@@ -567,7 +595,7 @@ export function scanAllPlayables(workspaceRoot = os.homedir()) {
   for (const d of topEntries) {
     if (!d.isDirectory()) continue;
     if (d.name.startsWith('.') || d.name.startsWith('_')) continue;
-    if (SKIP_DIRS.has(d.name)) continue;
+    if (SKIP_DIRS.has(d.name) || d.name === collectionDirName) continue;
 
     const full = path.join(workspaceRoot, d.name);
     candidatePaths.push(full);
@@ -584,8 +612,8 @@ export function scanAllPlayables(workspaceRoot = os.homedir()) {
     }
   }
 
-  // Scan managed workinmanstrokes collection directory (C:\Users\18108\workinmanstrokes\*)
-  const wmsRoot = path.join(workspaceRoot, 'workinmanstrokes');
+  // Scan the managed GitHub collection directory (<workspace>/<collectionDirName>/*)
+  const wmsRoot = path.join(workspaceRoot, collectionDirName);
   if (fs.existsSync(wmsRoot)) {
     try {
       for (const d of fs.readdirSync(wmsRoot, { withFileTypes: true })) {
@@ -593,7 +621,7 @@ export function scanAllPlayables(workspaceRoot = os.homedir()) {
         const repoDir = path.join(wmsRoot, d.name);
 
         if (d.name === 'artifacts') {
-          // Expose each playable web game/app published inside workinmanstrokes/artifacts
+          // Expose each playable web game/app published inside <collection>/artifacts
           for (const sub of ARTIFACT_SUBAPPS) {
             const subDir = path.join(repoDir, sub);
             if (fs.existsSync(path.join(subDir, 'index.html'))) {
@@ -604,7 +632,7 @@ export function scanAllPlayables(workspaceRoot = os.homedir()) {
         }
 
         if (d.name === 'test-builds') {
-          // Expose unique web builds inside workinmanstrokes/test-builds
+          // Expose unique web builds inside <collection>/test-builds
           for (const sub of TEST_BUILD_SUBAPPS) {
             const subDir = path.join(repoDir, sub);
             if (fs.existsSync(path.join(subDir, 'index.html'))) {
@@ -619,14 +647,14 @@ export function scanAllPlayables(workspaceRoot = os.homedir()) {
     } catch {}
   }
 
-  const seenIds = new Set();
   for (const dirPath of candidatePaths) {
     if (path.basename(dirPath) === 'web') continue;
-    const item = inspectPlayableCandidate(dirPath);
-    if (!item || seenIds.has(item.id)) continue;
-    seenIds.add(item.id);
-    results.push(item);
+    const item = inspectPlayableCandidate(dirPath, { githubUsername, collectionDirName });
+    if (item) results.push(item);
   }
+  const deduped = dedupeCatalog(results);
+  results.length = 0;
+  results.push(...deduped);
 
   // Sort: Hockey Arcade 2026 pinned at very top of Games, then Games vs Apps, then recently updated
   results.sort((a, b) => {
@@ -637,4 +665,33 @@ export function scanAllPlayables(workspaceRoot = os.homedir()) {
   });
 
   return results;
+}
+
+// Dedupe by repo/workspace identity: the same GitHub repo cloned in two
+// places (or a folder reachable from both the workspace root and the
+// collection dir) appears once. The playable, most recently updated copy
+// wins; ties keep the first seen.
+export function dedupeCatalog(items) {
+  const byKey = new Map();
+  for (const item of items) {
+    const origin = (item.gitOrigin || '')
+      .toLowerCase()
+      .replace(/\.git$/, '')
+      .replace(/^(https?:\/\/|git@)/, '')
+      .replace(':', '/');
+    const key = origin || `path:${path.resolve(item.path).toLowerCase()}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, item);
+      continue;
+    }
+    const score = (i) => (i.playable ? 2 : 0) + (i.broken ? 0 : 1);
+    if (
+      score(item) > score(existing) ||
+      (score(item) === score(existing) && item.lastUpdatedMs > existing.lastUpdatedMs)
+    ) {
+      byKey.set(key, item);
+    }
+  }
+  return [...byKey.values()];
 }

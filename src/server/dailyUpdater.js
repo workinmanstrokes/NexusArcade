@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { acquireSyncLock, releaseSyncLock, readLock } from './syncLock.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..', '..');
@@ -40,10 +41,13 @@ export function getTodayDateKey(date = new Date()) {
   return `${y}-${m}-${d}`;
 }
 
-export function getNextDailyIso() {
+export function getNextDailyIso(syncTime = '09:00') {
+  const [hh, mm] = /^\d{2}:\d{2}$/.test(syncTime || '')
+    ? syncTime.split(':').map(Number)
+    : [9, 0];
   const now = new Date();
   const next = new Date(now);
-  next.setHours(9, 0, 0, 0);
+  next.setHours(hh, mm, 0, 0);
   if (next.getTime() <= now.getTime()) {
     next.setDate(next.getDate() + 1);
   }
@@ -91,6 +95,12 @@ export function loadDailyState() {
         nextScheduledIso: getNextDailyIso(),
         totalRuns: parsed.totalRuns || 0,
         taskScheduled: Boolean(parsed.taskScheduled),
+        lastSyncAt: parsed.lastSyncAt || parsed.lastDailyRunIso || null,
+        lastSuccessAt: parsed.lastSuccessAt || null,
+        lastTrigger: parsed.lastTrigger || null,
+        status: parsed.status || (parsed.lastDailyRunIso ? 'ok' : 'never-run'),
+        error: parsed.error || null,
+        lock: readLock(),
         history: Array.isArray(parsed.history) ? parsed.history.slice(0, 30) : []
       };
     }
@@ -102,13 +112,21 @@ export function loadDailyState() {
     nextScheduledIso: getNextDailyIso(),
     totalRuns: 0,
     taskScheduled: false,
+    lastSyncAt: null,
+    lastSuccessAt: null,
+    lastTrigger: null,
+    status: 'never-run',
+    error: null,
+    lock: readLock(),
     history: []
   };
 }
 
-export function saveDailyState(state) {
+export function saveDailyState(state, syncTime) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  state.nextScheduledIso = getNextDailyIso();
+  state.nextScheduledIso = getNextDailyIso(syncTime);
+  const { lock, ...persisted } = state;
+  state = persisted;
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
 }
 
@@ -141,7 +159,7 @@ function execAsync(cmd, args, cwd, timeoutMs = 90000) {
 }
 
 // Register Windows Scheduled Task so NexusArcade syncs daily even if closed!
-export async function ensureWindowsDailyTaskRegistered() {
+export async function ensureWindowsDailyTaskRegistered(syncTime = '09:00') {
   if (process.platform !== 'win32') return false;
   const scriptPath = path.join(APP_ROOT, 'scripts', 'daily-update.js');
   if (!fs.existsSync(scriptPath)) return false;
@@ -162,7 +180,7 @@ export async function ensureWindowsDailyTaskRegistered() {
       '/TR',
       tr,
       '/ST',
-      '09:00',
+      /^\d{2}:\d{2}$/.test(syncTime || '') ? syncTime : '09:00',
       '/F'
     ],
     APP_ROOT,
@@ -171,9 +189,9 @@ export async function ensureWindowsDailyTaskRegistered() {
   return res.ok;
 }
 
-function collectLocalGitDirs(workspaceRoot) {
+function collectLocalGitDirs(workspaceRoot, collectionDirName) {
   const gitDirs = [];
-  const rootsToScan = [workspaceRoot, path.join(workspaceRoot, 'workinmanstrokes')];
+  const rootsToScan = [workspaceRoot, path.join(workspaceRoot, collectionDirName)];
 
   for (const base of rootsToScan) {
     if (!fs.existsSync(base)) continue;
@@ -223,28 +241,37 @@ async function maybeBuildProject(dirPath) {
   return out.ok;
 }
 
-export async function runDailyUpdate({
+async function runDailyUpdateInner({
   workspaceRoot = os.homedir(),
   trigger = 'scheduled-daily',
+  githubUsername = 'workinmanstrokes',
+  collectionDirName = githubUsername,
+  syncTime = '09:00',
+  problems = [],
   onProgress = () => {}
 } = {}) {
   const state = loadDailyState();
   const startedMs = Date.now();
   const dateKey = getTodayDateKey();
 
-  const wmsDir = path.join(workspaceRoot, 'workinmanstrokes');
-  fs.mkdirSync(wmsDir, { recursive: true });
+  const errors = [...problems];
+  const wmsDir = path.join(workspaceRoot, collectionDirName);
+  if (!fs.existsSync(workspaceRoot)) {
+    errors.push(`Workspace root does not exist: ${workspaceRoot}`);
+  } else {
+    fs.mkdirSync(wmsDir, { recursive: true });
+  }
 
   const newReposCloned = [];
   const updatedRepos = [];
   const rebuiltRepos = [];
 
-  onProgress({ step: 'discover', message: 'Checking github.com/workinmanstrokes for new games & apps...' });
+  onProgress({ step: 'discover', message: `Checking github.com/${githubUsername} for new games & apps...` });
 
-  // 1. Discover & clone any brand-new repos published on github.com/workinmanstrokes
+  // 1. Discover & clone any brand-new repos published on the configured GitHub account
   const ghOut = await execAsync(
     'gh',
-    ['repo', 'list', 'workinmanstrokes', '--limit', '200', '--json', 'name,url,description,pushedAt'],
+    ['repo', 'list', githubUsername, '--limit', '200', '--json', 'name,url,description,pushedAt'],
     workspaceRoot,
     25000
   );
@@ -252,12 +279,12 @@ export async function runDailyUpdate({
   if (ghOut.ok && ghOut.stdout) {
     try {
       const remoteRepos = JSON.parse(ghOut.stdout);
-      const localGitDirs = collectLocalGitDirs(workspaceRoot);
+      const localGitDirs = collectLocalGitDirs(workspaceRoot, collectionDirName);
       const existingRemoteSlugs = new Set();
       for (const gd of localGitDirs) {
         try {
           const cfg = fs.readFileSync(path.join(gd, '.git', 'config'), 'utf8');
-          const m = cfg.match(/workinmanstrokes\/([^.\s/]+)(?:\.git)?/i);
+          const m = cfg.match(new RegExp(`${githubUsername}/([^.\\s/]+)(?:\\.git)?`, 'i'));
           if (m) existingRemoteSlugs.add(m[1].toLowerCase());
         } catch {}
       }
@@ -270,7 +297,7 @@ export async function runDailyUpdate({
         const targetDir = path.join(wmsDir, r.name);
         if (fs.existsSync(targetDir)) continue;
 
-        onProgress({ step: 'clone', message: `Cloning new workinmanstrokes title: ${r.name}...` });
+        onProgress({ step: 'clone', message: `Cloning new ${githubUsername} title: ${r.name}...` });
         const cloneRes = await execAsync(
           'git',
           ['clone', '--depth', '1', `${r.url}.git`, targetDir],
@@ -283,13 +310,17 @@ export async function runDailyUpdate({
           if (built) rebuiltRepos.push(r.name);
         }
       }
-    } catch {
-      // ignore JSON parse issues
+    } catch (err) {
+      errors.push(`Could not parse GitHub repo list: ${err.message}`);
     }
+  } else if (fs.existsSync(workspaceRoot)) {
+    errors.push(
+      `GitHub repo list failed (is the gh CLI installed and signed in?): ${(ghOut.stderr || 'unknown error').slice(0, 300)}`
+    );
   }
 
   // 2. Pull latest commits across all clean local git repositories
-  const allGitDirs = collectLocalGitDirs(workspaceRoot);
+  const allGitDirs = fs.existsSync(workspaceRoot) ? collectLocalGitDirs(workspaceRoot, collectionDirName) : [];
   let checkedCount = 0;
 
   for (const repoPath of allGitDirs) {
@@ -330,33 +361,65 @@ export async function runDailyUpdate({
   }
 
   // 3. Ensure Windows Daily Scheduled Task is registered
-  const taskOk = await ensureWindowsDailyTaskRegistered();
+  const taskOk = await ensureWindowsDailyTaskRegistered(syncTime);
 
   const summary =
     newReposCloned.length === 0 && updatedRepos.length === 0
       ? `Checked ${checkedCount} repositories — all games & apps are on the latest ${dateKey} build.`
       : `Added ${newReposCloned.length} new repo(s) and updated ${updatedRepos.length} title(s) (${rebuiltRepos.length} web bundle(s) rebuilt).`;
 
+  const status = errors.length ? 'error' : 'ok';
   const entry = {
     id: `sync-${startedMs}`,
     dateKey,
     timestampIso: new Date().toISOString(),
     durationMs: Date.now() - startedMs,
     trigger,
+    status,
+    errors,
     totalChecked: checkedCount,
     newReposCloned,
     updatedRepos,
     rebuiltRepos,
-    summary
+    summary: errors.length ? `${summary} Sync errors: ${errors.join(' ')}` : summary
   };
 
-  state.lastDailyDateKey = dateKey;
+  // A failed sync must not mark today as done: lastDailyDateKey only
+  // advances on success, so the next trigger retries and the error stays
+  // visible in the feed instead of going silently stale.
+  if (status === 'ok') {
+    state.lastDailyDateKey = dateKey;
+    state.lastSuccessAt = entry.timestampIso;
+  }
   state.lastDailyRunIso = entry.timestampIso;
   state.lastDailyRunMs = Date.now();
+  state.lastSyncAt = entry.timestampIso;
+  state.lastTrigger = trigger;
+  state.status = status;
+  state.error = errors.length ? errors.join(' ') : null;
   state.totalRuns = (state.totalRuns || 0) + 1;
   state.taskScheduled = taskOk || state.taskScheduled;
   state.history = [entry, ...(state.history || [])].slice(0, 30);
 
-  saveDailyState(state);
-  return { state, entry };
+  saveDailyState(state, syncTime);
+  return { state: loadDailyState(), entry };
+}
+
+// Public entry point: every trigger (Task Scheduler, startup, watcher,
+// manual UI) funnels through the single sync lock. A concurrent trigger
+// gets { alreadyRunning: true, heldBy } and does not start a second sync.
+export async function runDailyUpdate(options = {}) {
+  const lock = acquireSyncLock({
+    trigger: options.trigger || 'scheduled-daily',
+    staleMinutes: options.staleLockMinutes || 120,
+    lockFile: options.lockFile
+  });
+  if (!lock.acquired) {
+    return { state: loadDailyState(), entry: null, alreadyRunning: true, heldBy: lock.heldBy };
+  }
+  try {
+    return await runDailyUpdateInner(options);
+  } finally {
+    releaseSyncLock(lock.token, options.lockFile);
+  }
 }

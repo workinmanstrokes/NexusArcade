@@ -1,0 +1,12 @@
+{
+  "workspaceRoot": "C:\\Users\\your-name",
+  "githubUsername": "your-github-username",
+  "collectionDirName": "your-github-username",
+  "syncTime": "09:00",
+  "staleLockMinutes": 120,
+  "overrides": {
+    "pinned": [],
+    "hidden": [],
+    "excluded": []
+  }
+}

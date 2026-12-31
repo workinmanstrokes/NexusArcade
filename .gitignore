@@ -4,3 +4,8 @@ release/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local machine config, sync state, and lock (never commit personal paths)
+config.local.json
+data/daily-updates.json
+data/sync.lock.json
