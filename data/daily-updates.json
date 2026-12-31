@@ -1,0 +1,45 @@
+{
+  "lastDailyDateKey": "2026-12-02",
+  "lastDailyRunIso": "2026-12-02T07:13:42.010Z",
+  "lastDailyRunMs": 1796195622010,
+  "nextScheduledIso": "2026-12-02T14:00:00.000Z",
+  "totalRuns": 1,
+  "taskScheduled": true,
+  "history": [
+    {
+      "id": "sync-1796195571996",
+      "dateKey": "2026-12-02",
+      "timestampIso": "2026-12-02T07:13:42.010Z",
+      "durationMs": 50014,
+      "trigger": "windows-daily-task",
+      "totalChecked": 46,
+      "newReposCloned": [],
+      "updatedRepos": [
+        {
+          "name": "aether-surge-app",
+          "path": "C:\\Users\\18108\\aether-surge-app",
+          "commits": [
+            "e09aa6f Merge pull request #21 from workinmanstrokes/cursor/trade-up-trader-e336",
+            "5937470 Add Rigirino Affaroni, a post-run Trade-Up clerk",
+            "f3de284 Only clear this game's own offline caches",
+            "b32c94e Merge pull request #7 from workinmanstrokes/feat/ios-pwa",
+            "c981168 Merge remote-tracking branch 'origin/master' into feat/ios-pwa"
+          ]
+        },
+        {
+          "name": "diddlersFreq0ff-v02",
+          "path": "C:\\Users\\18108\\diddlersFreq0ff-v02",
+          "commits": [
+            "de5f6bb Only clear this game's own offline caches",
+            "151841f Merge pull request #3 from workinmanstrokes/fun/juice-and-ads",
+            "dcdf8f8 Merge remote-tracking branch 'origin/master' into fun/juice-and-ads",
+            "132e8d4 Merge pull request #6 from workinmanstrokes/polish/visual-qa",
+            "155e82d Merge branch 'master' into polish/visual-qa"
+          ]
+        }
+      ],
+      "rebuiltRepos": [],
+      "summary": "Added 0 new repo(s) and updated 2 title(s) (0 web bundle(s) rebuilt)."
+    }
+  ]
+}

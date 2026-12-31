@@ -1,0 +1,33 @@
+{
+  "name": "nexus-arcade",
+  "version": "1.0.0",
+  "description": "Live Auto-Updating Split-Pane Desktop Arcade for All Local Playable Games & Apps",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev:ui": "vite",
+    "build:ui": "vite build",
+    "server": "node src/server/index.js",
+    "desktop": "electron .",
+    "dist:win": "node scripts/package-and-install.js"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^6.0.2",
+    "@fontsource/jetbrains-mono": "^6.0.2",
+    "chokidar": "^4.0.3",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "rcedit": "^5.0.2",
+    "tailwindcss": "^4.0.9",
+    "vite": "^6.2.0"
+  }
+}
