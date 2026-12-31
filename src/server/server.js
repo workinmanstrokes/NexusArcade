@@ -569,7 +569,7 @@ public static class NexusArcadeAutoExport
         let html = fs.readFileSync(indexFile, 'utf8');
         html = html
           .replace(/(src|href)=["']\/(?!\/)/gi, '$1="./')
-          .replace(/navigator\.serviceWorker\.register/g, 'void');
+          .replace(/navigator\.serviceWorker\.register/g, '(()=>Promise.resolve())');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.send(html);
       }
@@ -587,8 +587,13 @@ public static class NexusArcadeAutoExport
     if (m) {
       const item = getItem(m[1]);
       if (item?.webRoot) {
-        const candidate = path.join(item.webRoot, req.path);
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const rootDir = path.resolve(item.webRoot);
+        const candidate = path.resolve(path.join(rootDir, req.path));
+        if (
+          candidate.startsWith(rootDir + path.sep) &&
+          fs.existsSync(candidate) &&
+          fs.statSync(candidate).isFile()
+        ) {
           res.setHeader('Cache-Control', 'no-store');
           return res.sendFile(candidate);
         }

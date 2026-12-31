@@ -78,9 +78,15 @@ function cssRectToScreenPixels(cssRect) {
 function runDockerCmd(args) {
   return new Promise((resolve) => {
     const dockerExe = getStageDockerExe();
-    if (!fs.existsSync(dockerExe)) return resolve({ ok: false, stdout: '' });
-    execFile(dockerExe, args.map(String), { windowsHide: true, timeout: 12000 }, (err, stdout = '') => {
-      resolve({ ok: !err, stdout: String(stdout).trim() });
+    if (!fs.existsSync(dockerExe)) {
+      return resolve({ ok: false, stdout: '', error: `StageDocker.exe not found at ${dockerExe}` });
+    }
+    execFile(dockerExe, args.map(String), { windowsHide: true, timeout: 12000 }, (err, stdout = '', stderr = '') => {
+      if (err) {
+        const msg = String(stderr || err.message || 'StageDocker failed').trim();
+        return resolve({ ok: false, stdout: String(stdout).trim(), code: err.code, error: msg });
+      }
+      resolve({ ok: true, stdout: String(stdout).trim() });
     });
   });
 }
@@ -220,7 +226,17 @@ app.whenReady().then(async () => {
 
     const ownerDec = getOwnerHwndDecimal();
     const dockRes = await runDockerCmd(['dock', proc.pid, ownerDec, px.x, px.y, px.w, px.h]);
-    if (dockRes.ok && dockRes.stdout && dockedSession === session) {
+    if (!dockRes.ok) {
+      if (dockedSession === session) {
+        await stopActiveDockedGame();
+      }
+      return {
+        ok: false,
+        error: dockRes.error || `StageDocker dock failed (exit code ${dockRes.code ?? 'unknown'})`,
+        pid: proc.pid
+      };
+    }
+    if (dockRes.stdout && dockedSession === session) {
       session.hwnd = dockRes.stdout.split(/\r?\n/)[0].trim();
       // Re-sync with latest CSS rect in case layout settled while booting
       await repositionDockedGame();
